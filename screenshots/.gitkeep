@@ -1,0 +1,5 @@
+# Place your screenshots here:
+# - disconnected.png (Wallet disconnected state)
+# - connected.png (Wallet connected and balance displayed)
+# - transaction-success.png (Successful transaction feedback)
+# - transaction-result.png (Transaction hash displayed)
