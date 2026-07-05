@@ -1,560 +1,792 @@
-import { useState } from 'react';
-import { useStellar } from './hooks/useStellar';
-import { motion, AnimatePresence } from 'framer-motion';
-import { 
-  Wallet, 
-  Send, 
-  Coins, 
-  LogOut, 
-  AlertCircle, 
-  CheckCircle2, 
-  Globe, 
-  RefreshCw, 
-  ExternalLink,
-  ChevronRight,
-  TrendingUp,
-  ShieldCheck,
-  Zap,
-  Info
-} from 'lucide-react';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import {
+  StellarWalletsKit,
+  WalletNetwork,
+  ISupportedWallet,
+  FREIGHTER_ID,
+  XBULL_ID,
+  LOBSTR_ID
+} from '@creit.tech/stellar-wallets-kit';
+import * as sdk from '@stellar/stellar-sdk';
 
-function App() {
-  const {
-    publicKey,
-    balance,
-    loading,
-    error,
-    txHash,
-    connectWallet,
-    disconnectWallet,
-    sendXLM,
-    refreshBalance
-  } = useStellar();
+// ─── Types ────────────────────────────────────────────
 
-  const [recipient, setRecipient] = useState('');
-  const [amount, setAmount] = useState('');
-  const [formError, setFormError] = useState<string | null>(null);
+interface Campaign {
+  id: number;
+  creator: string;
+  title: string;
+  description: string;
+  goal: bigint;
+  deadline: number;
+  raised: bigint;
+  withdrawn: boolean;
+}
 
-  // Helper to truncate wallet address
-  const truncateAddress = (addr: string) => {
-    if (!addr) return '';
-    return `${addr.slice(0, 6)}...${addr.slice(-6)}`;
+interface ContractEvent {
+  id: string;
+  type: string;
+  data: Record<string, unknown>;
+  ledger: number;
+  timestamp: number;
+}
+
+type TxStatus = 'idle' | 'building' | 'signing' | 'submitting' | 'success' | 'error';
+type WalletErrorCode = 'WALLET_NOT_FOUND' | 'USER_REJECTED' | 'INSUFFICIENT_BALANCE' | 'UNKNOWN';
+
+// ─── Constants ────────────────────────────────────────
+
+const RPC_URL = 'https://soroban-testnet.stellar.org';
+const HORIZON_URL = 'https://horizon-testnet.stellar.org';
+const CONTRACT_ID = import.meta.env.VITE_CONTRACT_ID || '';
+const NETWORK_PASSPHRASE = sdk.Networks.TESTNET;
+
+// ─── Utility Functions ────────────────────────────────
+
+export function xlmToStroops(xlm: string): bigint {
+  const parts = xlm.split('.');
+  const whole = BigInt(parts[0]) * 10_000_000n;
+  if (parts.length === 1) return whole;
+  const frac = parts[1].padEnd(7, '0').slice(0, 7);
+  return whole + BigInt(frac);
+}
+
+export function stroopsToXlm(s: bigint): string {
+  const sign = s < 0n ? '-' : '';
+  const abs = s < 0n ? -s : s;
+  const whole = abs / 10_000_000n;
+  const frac = (abs % 10_000_000n).toString().padStart(7, '0').slice(0, 4);
+  return `${sign}${whole}.${frac}`;
+}
+
+export function progressPercent(raised: bigint, goal: bigint): number {
+  if (goal === 0n) return 0;
+  const pct = Number((raised * 100n) / goal);
+  return Math.min(pct, 100);
+}
+
+export function isExpired(deadline: number): boolean {
+  return Date.now() / 1000 > deadline;
+}
+
+export function explorerTx(hash: string): string {
+  return `https://stellar.expert/explorer/testnet/tx/${hash}`;
+}
+
+export function classifyError(err: unknown): WalletErrorCode {
+  const msg = String(err).toLowerCase();
+  const code = (err as { code?: number })?.code;
+
+  if (code === -4 || msg.includes('not installed') || msg.includes('not found') || msg.includes('no extension')) {
+    return 'WALLET_NOT_FOUND';
+  }
+  if (code === -3 || msg.includes('rejected') || msg.includes('denied') || msg.includes('cancelled') || msg.includes('user declined')) {
+    return 'USER_REJECTED';
+  }
+  if (msg.includes('insufficient') || msg.includes('underfunded') || msg.includes('not enough')) {
+    return 'INSUFFICIENT_BALANCE';
+  }
+  return 'UNKNOWN';
+}
+
+// ─── Contract Helpers ─────────────────────────────────
+
+const rpcServer = new sdk.rpc.Server(RPC_URL);
+
+function getScVal(type: string, value: unknown): sdk.xdr.ScVal {
+  switch (type) {
+    case 'address':
+      return sdk.nativeToScVal(sdk.Address.fromString(value as string), { type: 'address' });
+    case 'u32':
+      return sdk.nativeToScVal(value as number, { type: 'u32' });
+    case 'i128':
+      return sdk.nativeToScVal(value as bigint, { type: 'i128' });
+    case 'u64':
+      return sdk.nativeToScVal(value as number, { type: 'u64' });
+    case 'string':
+      return sdk.nativeToScVal(value as string, { type: 'string' });
+    default:
+      return sdk.nativeToScVal(value);
+  }
+}
+
+async function callRead(caller: string, method: string, args: sdk.xdr.ScVal[] = []): Promise<sdk.xdr.ScVal | null> {
+  const account = await rpcServer.getAccount(caller);
+  const contract = new sdk.Contract(CONTRACT_ID);
+  const tx = new sdk.TransactionBuilder(account, {
+    fee: '100',
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(contract.call(method, ...args))
+    .setTimeout(30)
+    .build();
+
+  const sim = await rpcServer.simulateTransaction(tx);
+  if (sdk.rpc.Api.isSimulationError(sim)) return null;
+  return (sim as sdk.rpc.Api.SimulateTransactionSuccessResponse).result?.retval ?? null;
+}
+
+async function buildWriteTx(caller: string, method: string, args: sdk.xdr.ScVal[] = []): Promise<string> {
+  const account = await rpcServer.getAccount(caller);
+  const contract = new sdk.Contract(CONTRACT_ID);
+  const tx = new sdk.TransactionBuilder(account, {
+    fee: '10000000',
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(contract.call(method, ...args))
+    .setTimeout(120)
+    .build();
+
+  const sim = await rpcServer.simulateTransaction(tx);
+  if (sdk.rpc.Api.isSimulationError(sim)) {
+    throw new Error(`Simulation failed: ${JSON.stringify(sim)}`);
+  }
+  const assembled = sdk.rpc.assembleTransaction(tx, sim).build();
+  return assembled.toXDR();
+}
+
+async function submitTx(signedXdr: string): Promise<{ hash: string; ledger: number }> {
+  const tx = sdk.TransactionBuilder.fromXDR(signedXdr, NETWORK_PASSPHRASE);
+  const response = await rpcServer.sendTransaction(tx);
+
+  if (response.status === 'ERROR') {
+    throw new Error(`Transaction failed: ${response.errorResult?.toXDR('base64') || 'Unknown error'}`);
+  }
+
+  let result = await rpcServer.getTransaction(response.hash);
+  let attempts = 0;
+  while (result.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND && attempts < 20) {
+    await new Promise(r => setTimeout(r, 1500));
+    result = await rpcServer.getTransaction(response.hash);
+    attempts++;
+  }
+
+  if (result.status === sdk.rpc.Api.GetTransactionStatus.SUCCESS) {
+    return { hash: response.hash, ledger: result.ledger };
+  }
+  throw new Error(`Transaction failed with status: ${result.status}`);
+}
+
+// ─── Campaign Parsing ─────────────────────────────────
+
+function parseCampaign(scVal: sdk.xdr.ScVal): Campaign {
+  const native = sdk.scValToNative(scVal) as Record<string, unknown>;
+  return {
+    id: Number(native.id),
+    creator: String(native.creator),
+    title: String(native.title),
+    description: String(native.description),
+    goal: BigInt(String(native.goal)),
+    deadline: Number(native.deadline),
+    raised: BigInt(String(native.raised)),
+    withdrawn: Boolean(native.withdrawn),
+  };
+}
+
+async function getAllCampaigns(caller: string): Promise<Campaign[]> {
+  const countVal = await callRead(caller, 'get_campaign_count');
+  if (!countVal) return [];
+  const count = Number(sdk.scValToNative(countVal));
+
+  const campaigns: Campaign[] = [];
+  for (let i = 0; i < count; i++) {
+    const val = await callRead(caller, 'get_campaign', [getScVal('u32', i)]);
+    if (val) campaigns.push(parseCampaign(val));
+  }
+  return campaigns;
+}
+
+// ─── Wallet Kit Setup ─────────────────────────────────
+
+let walletKit: StellarWalletsKit | null = null;
+
+function getWalletKit(): StellarWalletsKit {
+  if (!walletKit) {
+    walletKit = new StellarWalletsKit({
+      network: WalletNetwork.TESTNET,
+      selectedWalletId: FREIGHTER_ID,
+      modules: [],
+    });
+  }
+  return walletKit;
+}
+
+// ─── App Component ────────────────────────────────────
+
+export default function App() {
+  // Wallet state
+  const [address, setAddress] = useState<string>('');
+  const [balance, setBalance] = useState<string>('');
+  const [connected, setConnected] = useState(false);
+
+  // Campaign state
+  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  // TX state
+  const [txStatus, setTxStatus] = useState<TxStatus>('idle');
+  const [txHash, setTxHash] = useState('');
+  const [txError, setTxError] = useState('');
+  const [txErrorCode, setTxErrorCode] = useState<WalletErrorCode | ''>('');
+
+  // UI state
+  const [activeTab, setActiveTab] = useState<'campaigns' | 'events'>('campaigns');
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [events, setEvents] = useState<ContractEvent[]>([]);
+
+  // Form state
+  const [formTitle, setFormTitle] = useState('');
+  const [formDesc, setFormDesc] = useState('');
+  const [formGoal, setFormGoal] = useState('');
+  const [formDays, setFormDays] = useState('');
+
+  // Contribute input per campaign
+  const [contributeAmounts, setContributeAmounts] = useState<Record<number, string>>({});
+
+  const eventsRef = useRef<ContractEvent[]>([]);
+
+  // ─── Balance Fetch ────────────────────────────────
+
+  const fetchBalance = useCallback(async (addr: string) => {
+    try {
+      const resp = await fetch(`${HORIZON_URL}/accounts/${addr}`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const native = data.balances?.find((b: { asset_type: string }) => b.asset_type === 'native');
+      if (native) setBalance(parseFloat(native.balance).toFixed(2));
+    } catch { /* ignore */ }
+  }, []);
+
+  // ─── Wallet Connect ──────────────────────────────
+
+  const connectWallet = async () => {
+    try {
+      const kit = getWalletKit();
+      await kit.openModal({
+        onWalletSelected: async (option: ISupportedWallet) => {
+          kit.setWallet(option.id);
+          const { address: addr } = await kit.getAddress();
+          setAddress(addr);
+          setConnected(true);
+          fetchBalance(addr);
+        },
+      });
+    } catch (err) {
+      const code = classifyError(err);
+      setTxErrorCode(code);
+      if (code === 'WALLET_NOT_FOUND') setTxError('Wallet extension not found. Please install Freighter, xBull, or LOBSTR.');
+      else if (code === 'USER_REJECTED') setTxError('Connection cancelled.');
+      else setTxError(String(err));
+      setTxStatus('error');
+    }
   };
 
-  // Validate form and send XLM
-  const handleSend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormError(null);
+  const disconnectWallet = () => {
+    setAddress('');
+    setBalance('');
+    setConnected(false);
+    setCampaigns([]);
+    setTxStatus('idle');
+    setTxHash('');
+    setTxError('');
+    setTxErrorCode('');
+  };
 
-    if (!publicKey) {
-      setFormError('Lütfen önce cüzdanınızı bağlayın.');
-      return;
-    }
+  // ─── Load Campaigns ──────────────────────────────
 
-    if (!recipient || recipient.trim() === '') {
-      setFormError('Lütfen alıcı adresini girin.');
-      return;
+  const loadCampaigns = useCallback(async () => {
+    if (!connected || !address || !CONTRACT_ID) return;
+    setLoading(true);
+    try {
+      const data = await getAllCampaigns(address);
+      setCampaigns(data);
+    } catch (err) {
+      console.error('Failed to load campaigns:', err);
+    } finally {
+      setLoading(false);
     }
+  }, [connected, address]);
 
-    // Stellar addresses start with 'G' and are 56 characters long
-    const cleanRecipient = recipient.trim();
-    if (cleanRecipient.length !== 56 || !cleanRecipient.startsWith('G')) {
-      setFormError('Geçersiz Stellar adresi. Adres "G" ile başlamalı ve 56 karakter uzunluğunda olmalıdır.');
-      return;
-    }
+  useEffect(() => {
+    loadCampaigns();
+  }, [loadCampaigns]);
 
-    if (!amount || parseFloat(amount) <= 0) {
-      setFormError('Lütfen geçerli bir gönderim miktarı girin.');
-      return;
-    }
+  // ─── Auto Balance Refresh ────────────────────────
 
-    const currentBalance = parseFloat(balance);
-    const sendAmount = parseFloat(amount);
-    
-    if (isNaN(currentBalance)) {
-      setFormError('Hesap bakiyesi doğrulanamadı.');
-      return;
-    }
+  useEffect(() => {
+    if (!connected || !address) return;
+    const interval = setInterval(() => fetchBalance(address), 20000);
+    return () => clearInterval(interval);
+  }, [connected, address, fetchBalance]);
 
-    if (sendAmount > currentBalance) {
-      setFormError(`Yetersiz bakiye. Maksimum gönderebileceğiniz miktar: ${balance} XLM`);
-      return;
-    }
+  // ─── Event Streaming ─────────────────────────────
+
+  useEffect(() => {
+    if (!connected || !CONTRACT_ID) return;
+
+    const pollEvents = async () => {
+      try {
+        const latestLedger = await rpcServer.getLatestLedger();
+        const startLedger = Math.max(1, latestLedger.sequence - 100);
+
+        const response = await rpcServer.getEvents({
+          startLedger,
+          filters: [
+            {
+              type: 'contract' as sdk.rpc.Api.EventFilterType,
+              contractIds: [CONTRACT_ID],
+            },
+          ],
+          limit: 20,
+        });
+
+        if (response.events?.length) {
+          const newEvents: ContractEvent[] = response.events.map((e) => {
+            let type = 'unknown';
+            let data: Record<string, unknown> = {};
+
+            try {
+              if (e.topic?.length >= 2) {
+                type = sdk.scValToNative(e.topic[1]) as string;
+              }
+              if (e.value) {
+                data = sdk.scValToNative(e.value) as Record<string, unknown>;
+              }
+            } catch { /* parse error */ }
+
+            return { id: e.id, type, data, ledger: e.ledger, timestamp: Date.now() };
+          });
+
+          const existing = new Set(eventsRef.current.map(e => e.id));
+          const fresh = newEvents.filter(e => !existing.has(e.id));
+
+          if (fresh.length > 0) {
+            const updated = [...fresh, ...eventsRef.current].slice(0, 20);
+            eventsRef.current = updated;
+            setEvents(updated);
+
+            // Refresh campaigns after new events
+            setTimeout(loadCampaigns, 2000);
+          }
+        }
+      } catch { /* ignore polling errors */ }
+    };
+
+    const interval = setInterval(pollEvents, 8000);
+    pollEvents(); // initial fetch
+    return () => clearInterval(interval);
+  }, [connected, loadCampaigns]);
+
+  // ─── Transaction Helpers ──────────────────────────
+
+  const executeTx = async (buildFn: () => Promise<string>) => {
+    setTxStatus('building');
+    setTxHash('');
+    setTxError('');
+    setTxErrorCode('');
 
     try {
-      await sendXLM(cleanRecipient, amount);
-      // Clear form on success
-      setRecipient('');
-      setAmount('');
-    } catch {
-      // Errors are handled by the hook
+      const xdr = await buildFn();
+      setTxStatus('signing');
+
+      const kit = getWalletKit();
+      const { signedTxXdr } = await kit.signTransaction(unsignedXdr => Promise.resolve(signedTxXdr), {
+        xdr,
+        networkPassphrase: NETWORK_PASSPHRASE,
+        address,
+      });
+
+      setTxStatus('submitting');
+      const result = await submitTx(signedTxXdr);
+
+      setTxHash(result.hash);
+      setTxStatus('success');
+
+      // Refresh data after success
+      setTimeout(loadCampaigns, 3000);
+      setTimeout(() => fetchBalance(address), 3000);
+    } catch (err) {
+      const code = classifyError(err);
+      setTxErrorCode(code);
+
+      if (code === 'USER_REJECTED') setTxError('Transaction was rejected by user.');
+      else if (code === 'INSUFFICIENT_BALANCE') setTxError('Insufficient XLM balance.');
+      else if (code === 'WALLET_NOT_FOUND') setTxError('Wallet not found.');
+      else setTxError(String(err));
+
+      setTxStatus('error');
     }
   };
 
-  // Fast options for sending amount
-  const setPercentageAmount = (percent: number) => {
-    const currentBalance = parseFloat(balance);
-    if (!isNaN(currentBalance) && currentBalance > 0) {
-      // Leave a tiny buffer for transaction fees (Stellar fee is extremely low, but safe to keep 0.1 XLM)
-      const buffer = 0.1;
-      const calculated = Math.max(0, (currentBalance * percent) - buffer);
-      setAmount(calculated.toFixed(4));
-    }
+  // ─── Campaign Actions ────────────────────────────
+
+  const handleCreateCampaign = () => {
+    if (!formTitle || !formGoal || !formDays) return;
+    const goalStroops = xlmToStroops(formGoal);
+    const deadlineTs = Math.floor(Date.now() / 1000) + parseInt(formDays) * 86400;
+
+    executeTx(() => buildWriteTx(address, 'create_campaign', [
+      getScVal('address', address),
+      getScVal('string', formTitle),
+      getScVal('string', formDesc || 'No description'),
+      getScVal('i128', goalStroops),
+      getScVal('u64', deadlineTs),
+    ]));
+
+    setShowCreateModal(false);
+    setFormTitle('');
+    setFormDesc('');
+    setFormGoal('');
+    setFormDays('');
   };
 
-  const isUnfunded = balance.includes("Hesap Aktif Değil");
+  const handleContribute = (campaignId: number) => {
+    const amount = contributeAmounts[campaignId];
+    if (!amount || parseFloat(amount) <= 0) return;
+
+    executeTx(() => buildWriteTx(address, 'contribute', [
+      getScVal('address', address),
+      getScVal('u32', campaignId),
+      getScVal('i128', xlmToStroops(amount)),
+    ]));
+
+    setContributeAmounts(prev => ({ ...prev, [campaignId]: '' }));
+  };
+
+  const handleWithdraw = (campaignId: number) => {
+    executeTx(() => buildWriteTx(address, 'withdraw', [
+      getScVal('u32', campaignId),
+    ]));
+  };
+
+  const handleRefund = (campaignId: number) => {
+    executeTx(() => buildWriteTx(address, 'refund', [
+      getScVal('address', address),
+      getScVal('u32', campaignId),
+    ]));
+  };
+
+  // ─── Campaign Status ─────────────────────────────
+
+  const getCampaignStatus = (c: Campaign) => {
+    if (c.withdrawn) return { label: 'Withdrawn', className: 'badge-withdrawn' };
+    if (c.raised >= c.goal) return { label: 'Funded ✓', className: 'badge-funded' };
+    if (isExpired(c.deadline)) return { label: 'Ended', className: 'badge-ended' };
+    return { label: 'Active', className: 'badge-active' };
+  };
+
+  // ─── Render ───────────────────────────────────────
 
   return (
-    <div className="relative min-h-screen bg-[#0b0d19] text-gray-100 overflow-hidden font-sans selection:bg-purple-500/30 selection:text-white">
-      
-      {/* Background Decorative Cosmic Glows */}
-      <div className="absolute top-[-10%] left-[-10%] w-[50%] h-[50%] rounded-full bg-gradient-to-tr from-purple-900/40 to-indigo-900/10 blur-[120px] pointer-events-none animate-pulse-glow" />
-      <div className="absolute bottom-[-10%] right-[-10%] w-[50%] h-[50%] rounded-full bg-gradient-to-br from-pink-900/20 to-purple-950/30 blur-[150px] pointer-events-none animate-pulse-glow" style={{ animationDelay: '3s' }} />
-      <div className="absolute top-[30%] right-[20%] w-[250px] h-[250px] rounded-full bg-indigo-500/5 blur-[80px] pointer-events-none" />
+    <div className="app-container">
+      {/* Header */}
+      <header className="header">
+        <div className="header-logo">
+          <span>⭐</span> StarFund
+        </div>
+        <div className="wallet-section">
+          {connected ? (
+            <>
+              <div className="wallet-chip">
+                <span className="address">{address.slice(0, 4)}...{address.slice(-4)}</span>
+                <span className="balance">{balance} XLM</span>
+              </div>
+              <button className="btn btn-disconnect" onClick={disconnectWallet}>
+                Disconnect
+              </button>
+            </>
+          ) : (
+            <button className="btn btn-primary" onClick={connectWallet}>
+              🔗 Connect Wallet
+            </button>
+          )}
+        </div>
+      </header>
 
-      {/* Grid Pattern overlay */}
-      <div className="absolute inset-0 bg-[linear-gradient(to_right,#ffffff03_1px,transparent_1px),linear-gradient(to_bottom,#ffffff03_1px,transparent_1px)] bg-[size:40px_40px] [mask-image:radial-gradient(ellipse_60%_50%_at_50%_0%,#000_70%,transparent_100%)] pointer-events-none" />
+      {/* Hero */}
+      <section className="hero">
+        <h1>Decentralized Crowdfunding</h1>
+        <p>Create campaigns, contribute XLM, and fund ideas — all on-chain with Soroban smart contracts.</p>
+      </section>
 
-      {/* Main Container */}
-      <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col min-h-screen justify-between">
-        
-        {/* Header / Navbar */}
-        <motion.header 
-          initial={{ opacity: 0, y: -20 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.5 }}
-          className="flex items-center justify-between py-6 border-b border-white/5 backdrop-blur-md sticky top-0 z-50"
-        >
-          <div className="flex items-center space-x-3">
-            {/* Stellar Logo */}
-            <div className="p-2.5 bg-gradient-to-tr from-indigo-600 to-purple-600 rounded-xl shadow-lg shadow-indigo-500/20 flex items-center justify-center">
-              <svg className="w-6 h-6 text-white" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <path d="M12 2L2 12H9V22H15V12H22L12 2Z" fill="currentColor" />
-              </svg>
-            </div>
+      {/* TX Status */}
+      {txStatus !== 'idle' && (
+        <div className={`tx-status tx-${txStatus}`}>
+          <div className="tx-status-content">
+            {(txStatus === 'building' || txStatus === 'signing' || txStatus === 'submitting') && (
+              <div className="tx-spinner" />
+            )}
+            {txStatus === 'success' && <span>✅</span>}
+            {txStatus === 'error' && <span>❌</span>}
             <div>
-              <span className="text-2xl font-bold font-outfit tracking-wider bg-gradient-to-r from-white via-indigo-200 to-purple-400 bg-clip-text text-transparent">
-                StellarPay
-              </span>
-              <span className="hidden sm:inline-block ml-2 px-2 py-0.5 text-[10px] tracking-widest font-semibold uppercase bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 rounded-md">
-                Testnet
-              </span>
+              <div className="tx-label">
+                {txStatus === 'building' && 'Building transaction...'}
+                {txStatus === 'signing' && 'Waiting for wallet signature...'}
+                {txStatus === 'submitting' && 'Submitting to network...'}
+                {txStatus === 'success' && 'Transaction successful!'}
+                {txStatus === 'error' && `Error${txErrorCode ? ` [${txErrorCode}]` : ''}`}
+              </div>
+              {txStatus === 'success' && txHash && (
+                <div className="tx-hash">
+                  Hash: <a href={explorerTx(txHash)} target="_blank" rel="noopener noreferrer">{txHash.slice(0, 16)}...</a>
+                </div>
+              )}
+              {txStatus === 'error' && txError && (
+                <div className="tx-error-msg">{txError}</div>
+              )}
             </div>
           </div>
+        </div>
+      )}
 
-          <div className="flex items-center space-x-3">
-            {publicKey ? (
-              <div className="flex items-center space-x-2 bg-white/5 border border-white/10 rounded-2xl p-1.5 pl-3 shadow-inner">
-                <div className="flex items-center space-x-2">
-                  <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-                  <span className="text-sm font-mono font-medium text-gray-300 hidden sm:inline-block">
-                    {truncateAddress(publicKey)}
-                  </span>
-                  <span className="text-sm font-mono font-medium text-gray-300 sm:hidden">
-                    {publicKey.slice(0, 4)}...{publicKey.slice(-4)}
-                  </span>
-                </div>
-                <button
-                  onClick={disconnectWallet}
-                  title="Cüzdanı Kapat"
-                  className="p-2 text-gray-400 hover:text-red-400 hover:bg-red-500/10 rounded-xl transition-all duration-200"
-                >
-                  <LogOut className="w-4 h-4" />
-                </button>
+      {/* Main Content */}
+      {!connected ? (
+        <div className="connect-prompt">
+          <p>🔒</p>
+          <p>Connect Your Wallet</p>
+          <p>Connect with Freighter, xBull, or LOBSTR to start crowdfunding</p>
+          <button className="btn btn-primary" onClick={connectWallet}>🔗 Connect Wallet</button>
+        </div>
+      ) : (
+        <>
+          {/* Tabs */}
+          <div className="toolbar">
+            <div className="tabs">
+              <button className={`tab ${activeTab === 'campaigns' ? 'active' : ''}`} onClick={() => setActiveTab('campaigns')}>
+                🚀 Campaigns
+              </button>
+              <button className={`tab ${activeTab === 'events' ? 'active' : ''}`} onClick={() => setActiveTab('events')}>
+                📡 Live Feed {events.length > 0 && `(${events.length})`}
+              </button>
+            </div>
+            {activeTab === 'campaigns' && (
+              <button className="btn btn-primary" onClick={() => setShowCreateModal(true)}>
+                + New Campaign
+              </button>
+            )}
+          </div>
+
+          {/* Campaigns Tab */}
+          {activeTab === 'campaigns' && (
+            loading ? (
+              <div className="empty-state">
+                <p>⏳</p>
+                <p>Loading campaigns...</p>
+              </div>
+            ) : campaigns.length === 0 ? (
+              <div className="empty-state">
+                <p>📭</p>
+                <p>No campaigns yet</p>
+                <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', marginTop: 8 }}>
+                  Create the first campaign to get started!
+                </p>
               </div>
             ) : (
-              <motion.button
-                whileHover={{ scale: 1.02, boxShadow: '0 0 20px rgba(99, 102, 241, 0.4)' }}
-                whileTap={{ scale: 0.98 }}
-                onClick={connectWallet}
-                disabled={loading}
-                className="flex items-center space-x-2 px-5 py-2.5 rounded-2xl bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 text-white font-semibold text-sm shadow-lg shadow-purple-500/20 hover:brightness-110 transition-all duration-200 disabled:opacity-50"
-              >
-                {loading ? (
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Wallet className="w-4 h-4" />
-                )}
-                <span>Cüzdanı Bağla</span>
-              </motion.button>
-            )}
-          </div>
-        </motion.header>
+              <div className="campaigns-grid">
+                {campaigns.map((c) => {
+                  const status = getCampaignStatus(c);
+                  const pct = progressPercent(c.raised, c.goal);
+                  const expired = isExpired(c.deadline);
+                  const funded = c.raised >= c.goal;
+                  const deadlineDate = new Date(c.deadline * 1000).toLocaleDateString();
+                  const isCreator = c.creator === address;
 
-        {/* Hero & Interactive Main Content Area */}
-        <main className="flex-grow py-12 lg:py-20 grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-8 items-center">
-          
-          {/* Left Column: Hero Text & Features */}
-          <motion.div 
-            initial={{ opacity: 0, x: -30 }}
-            animate={{ opacity: 1, x: 0 }}
-            transition={{ duration: 0.6, delay: 0.1 }}
-            className="lg:col-span-6 space-y-8 text-center lg:text-left"
-          >
-            <div className="space-y-4">
-              <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-purple-500/10 border border-purple-500/20 text-purple-300 text-xs font-semibold">
-                <Globe className="w-3.5 h-3.5" />
-                <span>Merkeziyetsiz Stellar Ödemeleri</span>
-              </div>
-              <h1 className="text-4xl sm:text-5xl lg:text-6xl font-extrabold font-outfit tracking-tight leading-tight">
-                Yeni Nesil <br className="hidden sm:inline" />
-                <span className="bg-gradient-to-r from-indigo-400 via-purple-400 to-pink-400 bg-clip-text text-transparent">
-                  Web3 Transferleri
-                </span>
-              </h1>
-              <p className="text-base sm:text-lg text-gray-400 max-w-xl mx-auto lg:mx-0">
-                StellarPay ile cüzdanlar arası XLM transferlerinizi saniyeler içinde tamamlayın. Freighter cüzdan entegrasyonuyla güvenli ve düşük ücretli işlemlerin keyfini çıkarın.
-              </p>
-            </div>
-
-            {/* Feature Badges */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 max-w-lg mx-auto lg:mx-0">
-              <div className="bg-white/5 border border-white/5 rounded-2xl p-4 flex flex-col items-center lg:items-start text-center lg:text-left hover:bg-white/10 transition-all duration-300">
-                <div className="p-2 bg-indigo-500/10 text-indigo-400 rounded-xl mb-3">
-                  <Zap className="w-5 h-5" />
-                </div>
-                <h3 className="font-semibold text-sm mb-1 text-white">Yıldırım Hızında</h3>
-                <p className="text-xs text-gray-500">İşlemler 3-5 saniye içinde tamamlanır.</p>
-              </div>
-              
-              <div className="bg-white/5 border border-white/5 rounded-2xl p-4 flex flex-col items-center lg:items-start text-center lg:text-left hover:bg-white/10 transition-all duration-300">
-                <div className="p-2 bg-purple-500/10 text-purple-400 rounded-xl mb-3">
-                  <ShieldCheck className="w-5 h-5" />
-                </div>
-                <h3 className="font-semibold text-sm mb-1 text-white">Tam Güvenli</h3>
-                <p className="text-xs text-gray-500">Cüzdan kontrolü tamamen sizdedir.</p>
-              </div>
-
-              <div className="bg-white/5 border border-white/5 rounded-2xl p-4 flex flex-col items-center lg:items-start text-center lg:text-left hover:bg-white/10 transition-all duration-300">
-                <div className="p-2 bg-pink-500/10 text-pink-400 rounded-xl mb-3">
-                  <TrendingUp className="w-5 h-5" />
-                </div>
-                <h3 className="font-semibold text-sm mb-1 text-white">Sıfıra Yakın Ücret</h3>
-                <p className="text-xs text-gray-500">Milyonda bir oranında gas ücreti ödeyin.</p>
-              </div>
-            </div>
-
-            {!publicKey && (
-              <div className="flex justify-center lg:justify-start">
-                <motion.button
-                  whileHover={{ scale: 1.05 }}
-                  whileTap={{ scale: 0.95 }}
-                  onClick={connectWallet}
-                  className="flex items-center space-x-2 px-8 py-4 rounded-2xl bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 text-white font-bold shadow-lg shadow-purple-500/20 hover:brightness-110 transition-all duration-200"
-                >
-                  <span>Cüzdanını Bağla ve Başla</span>
-                  <ChevronRight className="w-5 h-5" />
-                </motion.button>
-              </div>
-            )}
-          </motion.div>
-
-          {/* Right Column: Interaction Hub */}
-          <motion.div 
-            initial={{ opacity: 0, x: 30 }}
-            animate={{ opacity: 1, x: 0 }}
-            transition={{ duration: 0.6, delay: 0.2 }}
-            className="lg:col-span-6 w-full max-w-md mx-auto"
-          >
-            {/* Wallet Status Hub */}
-            <div className="relative">
-              {/* Card Background Glow */}
-              <div className="absolute inset-0 bg-gradient-to-tr from-indigo-500/10 via-purple-500/5 to-pink-500/10 rounded-3xl blur-2xl pointer-events-none" />
-
-              <div className="relative bg-white/5 backdrop-blur-2xl border border-white/10 rounded-3xl p-6 sm:p-8 card-glow shadow-2xl">
-                
-                <AnimatePresence mode="wait">
-                  {!publicKey ? (
-                    /* STATE: Disconnected */
-                    <motion.div 
-                      key="disconnected"
-                      initial={{ opacity: 0, scale: 0.95 }}
-                      animate={{ opacity: 1, scale: 1 }}
-                      exit={{ opacity: 0, scale: 0.95 }}
-                      transition={{ duration: 0.3 }}
-                      className="text-center py-8 space-y-6"
-                    >
-                      <div className="w-20 h-20 bg-white/5 border border-white/10 rounded-3xl mx-auto flex items-center justify-center text-gray-400">
-                        <Wallet className="w-10 h-10 text-indigo-400" />
+                  return (
+                    <div className="campaign-card" key={c.id}>
+                      <div className="campaign-card-header">
+                        <div className="campaign-title">{c.title}</div>
+                        <span className={`badge ${status.className}`}>{status.label}</span>
                       </div>
-                      <div className="space-y-2">
-                        <h2 className="text-2xl font-bold font-outfit text-white">Portal Kilitli</h2>
-                        <p className="text-sm text-gray-400 max-w-xs mx-auto">
-                          Hesap bakiyenizi görmek ve Stellar ağında transfer yapmak için cüzdanınızı bağlayın.
-                        </p>
-                      </div>
-                      
-                      <button
-                        onClick={connectWallet}
-                        disabled={loading}
-                        className="w-full flex items-center justify-center space-x-2 py-4 px-6 rounded-2xl bg-white/5 hover:bg-white/10 border border-white/10 text-white font-semibold transition-all duration-300"
-                      >
-                        {loading ? (
-                          <>
-                            <RefreshCw className="w-5 h-5 animate-spin text-purple-400" />
-                            <span>Bağlantı Kuruluyor...</span>
-                          </>
-                        ) : (
-                          <>
-                            <Wallet className="w-5 h-5 text-indigo-400" />
-                            <span>Freighter ile Bağlan</span>
-                          </>
-                        )}
-                      </button>
-                    </motion.div>
-                  ) : (
-                    /* STATE: Connected */
-                    <motion.div 
-                      key="connected"
-                      initial={{ opacity: 0, scale: 0.95 }}
-                      animate={{ opacity: 1, scale: 1 }}
-                      exit={{ opacity: 0, scale: 0.95 }}
-                      transition={{ duration: 0.3 }}
-                      className="space-y-6"
-                    >
-                      {/* Balance Widget */}
-                      <div className="bg-gradient-to-br from-indigo-950/40 via-purple-950/20 to-black/20 border border-indigo-500/10 rounded-2xl p-5 relative overflow-hidden">
-                        <div className="absolute top-0 right-0 w-24 h-24 bg-indigo-500/5 rounded-full blur-xl pointer-events-none" />
-                        
-                        <div className="flex justify-between items-start">
-                          <div>
-                            <span className="text-xs font-semibold text-indigo-400 uppercase tracking-wider">CÜZDAN BAKİYESİ</span>
-                            <div className="flex items-baseline mt-1 space-x-1">
-                              <span className="text-3xl sm:text-4xl font-extrabold tracking-tight font-outfit bg-gradient-to-r from-white to-gray-300 bg-clip-text text-transparent">
-                                {balance.split(" ")[0]}
-                              </span>
-                              <span className="text-lg font-bold text-indigo-300 ml-1">XLM</span>
-                            </div>
-                          </div>
-                          
-                          <button
-                            onClick={refreshBalance}
-                            disabled={loading}
-                            className="p-2 text-gray-400 hover:text-indigo-400 hover:bg-indigo-500/10 rounded-xl transition-all duration-200 disabled:opacity-50"
-                            title="Bakiyeyi Yenile"
-                          >
-                            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-                          </button>
+                      <div className="campaign-desc">{c.description}</div>
+
+                      <div className="progress-container">
+                        <div className="progress-bar-bg">
+                          <div className="progress-bar-fill" style={{ width: `${pct}%` }} />
                         </div>
-
-                        {/* Unfunded Wallet Warning */}
-                        {isUnfunded && (
-                          <div className="mt-4 p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl flex items-start space-x-2.5">
-                            <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                            <div className="text-xs text-amber-300 leading-relaxed">
-                              <p className="font-semibold mb-0.5">Hesap Henüz Aktif Değil</p>
-                              <p>Testnet ağında bu hesabı aktif etmek için </p>
-                              <a 
-                                href={`https://laboratory.stellar.org/#friendbot?addr=${publicKey}`}
-                                target="_blank" 
-                                rel="noopener noreferrer"
-                                className="underline font-bold text-amber-400 hover:text-amber-300 inline-flex items-center"
-                              >
-                                Stellar Friendbot Faucet <ExternalLink className="w-3 h-3 ml-0.5 inline" />
-                              </a>
-                              <span> kullanabilirsiniz.</span>
-                            </div>
-                          </div>
-                        )}
+                        <div className="progress-stats">
+                          <span className="progress-raised">{stroopsToXlm(c.raised)} XLM</span>
+                          <span className="progress-percent">{pct}%</span>
+                          <span className="progress-goal">{stroopsToXlm(c.goal)} XLM</span>
+                        </div>
                       </div>
 
-                      {/* Transaction Form */}
-                      <form onSubmit={handleSend} className="space-y-4">
-                        <div className="space-y-1.5">
-                          <label htmlFor="recipient" className="text-xs font-semibold text-gray-400 uppercase tracking-wider">
-                            Alıcı Adresi
-                          </label>
-                          <div className="relative">
-                            <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-gray-500">
-                              <Wallet className="w-4.5 h-4.5" />
-                            </div>
-                            <input
-                              id="recipient"
-                              type="text"
-                              placeholder="G..."
-                              value={recipient}
-                              onChange={(e) => {
-                                setRecipient(e.target.value);
-                                setFormError(null);
-                              }}
-                              className="w-full bg-black/40 border border-white/10 rounded-2xl py-3 pl-11 pr-4 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all duration-200"
-                            />
-                          </div>
+                      <div className="campaign-stats">
+                        <div className="stat">
+                          <span className="stat-label">Deadline</span>
+                          <span className="stat-value">{deadlineDate}</span>
                         </div>
+                        <div className="stat">
+                          <span className="stat-label">Creator</span>
+                          <span className="stat-value">{c.creator.slice(0, 4)}...{c.creator.slice(-4)}</span>
+                        </div>
+                      </div>
 
-                        <div className="space-y-1.5">
-                          <div className="flex justify-between items-center">
-                            <label htmlFor="amount" className="text-xs font-semibold text-gray-400 uppercase tracking-wider">
-                              Miktar (XLM)
-                            </label>
-                            <span className="text-xs text-gray-500">
-                              Bakiyeniz: {balance.includes("Hesap Aktif Değil") ? "0" : balance} XLM
-                            </span>
-                          </div>
-                          
-                          <div className="relative">
-                            <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-gray-500">
-                              <Coins className="w-4.5 h-4.5" />
-                            </div>
+                      <div className="campaign-actions">
+                        {/* Active campaign — contribute */}
+                        {!expired && !c.withdrawn && !funded && (
+                          <div className="contribute-input-row" style={{ width: '100%' }}>
                             <input
-                              id="amount"
                               type="number"
-                              step="any"
-                              placeholder="0.00"
-                              value={amount}
-                              onChange={(e) => {
-                                setAmount(e.target.value);
-                                setFormError(null);
-                              }}
-                              className="w-full bg-black/40 border border-white/10 rounded-2xl py-3 pl-11 pr-4 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all duration-200"
+                              className="contribute-input"
+                              placeholder="XLM"
+                              step="0.1"
+                              min="0.1"
+                              value={contributeAmounts[c.id] || ''}
+                              onChange={(e) => setContributeAmounts(prev => ({ ...prev, [c.id]: e.target.value }))}
                             />
-                          </div>
-
-                          {/* Quick Percentage Buttons */}
-                          <div className="flex space-x-2 mt-1">
                             <button
-                              type="button"
-                              onClick={() => setPercentageAmount(0.25)}
-                              className="grow py-1 text-[11px] font-semibold bg-white/5 hover:bg-white/10 border border-white/5 rounded-lg text-gray-400 hover:text-white transition-all duration-200"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => handleContribute(c.id)}
+                              disabled={txStatus === 'building' || txStatus === 'signing' || txStatus === 'submitting'}
                             >
-                              25%
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPercentageAmount(0.5)}
-                              className="grow py-1 text-[11px] font-semibold bg-white/5 hover:bg-white/10 border border-white/5 rounded-lg text-gray-400 hover:text-white transition-all duration-200"
-                            >
-                              50%
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPercentageAmount(0.75)}
-                              className="grow py-1 text-[11px] font-semibold bg-white/5 hover:bg-white/10 border border-white/5 rounded-lg text-gray-400 hover:text-white transition-all duration-200"
-                            >
-                              75%
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPercentageAmount(1.0)}
-                              className="grow py-1 text-[11px] font-semibold bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/20 rounded-lg text-indigo-300 hover:text-indigo-200 transition-all duration-200"
-                            >
-                              Maks
+                              Contribute
                             </button>
                           </div>
-                        </div>
+                        )}
 
-                        {/* Submit Button */}
-                        <motion.button
-                          whileHover={{ scale: 1.01 }}
-                          whileTap={{ scale: 0.99 }}
-                          type="submit"
-                          disabled={loading || isUnfunded}
-                          className="w-full mt-2 flex items-center justify-center space-x-2 py-3.5 px-6 rounded-2xl bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 hover:brightness-110 text-white font-bold text-sm shadow-lg shadow-purple-500/20 disabled:opacity-50 disabled:pointer-events-none transition-all duration-200"
-                        >
-                          {loading ? (
-                            <>
-                              <RefreshCw className="w-4.5 h-4.5 animate-spin" />
-                              <span>Transfer Ediliyor...</span>
-                            </>
-                          ) : (
-                            <>
-                              <Send className="w-4.5 h-4.5" />
-                              <span>XLM Gönder</span>
-                            </>
-                          )}
-                        </motion.button>
-                      </form>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-
-                {/* Global Status Indicators (Errors, Succesess) inside the card */}
-                <div className="mt-4 space-y-3">
-                  <AnimatePresence>
-                    {/* Hook Errors */}
-                    {error && (
-                      <motion.div
-                        initial={{ opacity: 0, y: 10, scale: 0.95 }}
-                        animate={{ opacity: 1, y: 0, scale: 1 }}
-                        exit={{ opacity: 0, y: -10, scale: 0.95 }}
-                        className="p-4 rounded-2xl bg-red-500/10 border border-red-500/20 flex items-start space-x-3 text-red-300"
-                      >
-                        <AlertCircle className="w-5 h-5 shrink-0 text-red-400 mt-0.5" />
-                        <div className="text-xs">
-                          <p className="font-bold">Bir Hata Oluştu</p>
-                          <p className="mt-0.5 leading-relaxed">{error}</p>
-                        </div>
-                      </motion.div>
-                    )}
-
-                    {/* Local Form Validation Errors */}
-                    {formError && (
-                      <motion.div
-                        initial={{ opacity: 0, y: 10, scale: 0.95 }}
-                        animate={{ opacity: 1, y: 0, scale: 1 }}
-                        exit={{ opacity: 0, y: -10, scale: 0.95 }}
-                        className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-start space-x-3 text-amber-300"
-                      >
-                        <AlertCircle className="w-5 h-5 shrink-0 text-amber-400 mt-0.5" />
-                        <div className="text-xs">
-                          <p className="font-bold">Giriş Hatası</p>
-                          <p className="mt-0.5 leading-relaxed">{formError}</p>
-                        </div>
-                      </motion.div>
-                    )}
-
-                    {/* Success Message & Tx Hash */}
-                    {txHash && (
-                      <motion.div
-                        initial={{ opacity: 0, y: 10, scale: 0.95 }}
-                        animate={{ opacity: 1, y: 0, scale: 1 }}
-                        exit={{ opacity: 0, y: -10, scale: 0.95 }}
-                        className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 flex items-start space-x-3 text-emerald-300"
-                      >
-                        <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-400 mt-0.5" />
-                        <div className="text-xs grow">
-                          <p className="font-bold">Transfer Başarılı!</p>
-                          <p className="mt-0.5 text-gray-400 font-mono break-all bg-black/30 p-2 rounded-lg border border-white/5 my-1.5 selection:bg-emerald-500/20">
-                            {txHash}
-                          </p>
-                          <a
-                            href={`https://stellar.expert/explorer/testnet/tx/${txHash}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center space-x-1 text-emerald-400 hover:text-emerald-300 hover:underline font-bold transition-all duration-200 mt-1"
+                        {/* Funded — creator can withdraw */}
+                        {funded && !c.withdrawn && isCreator && (
+                          <button
+                            className="btn btn-success"
+                            onClick={() => handleWithdraw(c.id)}
+                            disabled={txStatus === 'building' || txStatus === 'signing' || txStatus === 'submitting'}
                           >
-                            <span>Stellar.expert ile Gör</span>
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
-                        </div>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-                </div>
+                            💰 Withdraw Funds
+                          </button>
+                        )}
 
+                        {/* Ended + not funded — refund */}
+                        {expired && !funded && !c.withdrawn && (
+                          <button
+                            className="btn btn-warning btn-sm"
+                            onClick={() => handleRefund(c.id)}
+                            disabled={txStatus === 'building' || txStatus === 'signing' || txStatus === 'submitting'}
+                          >
+                            🔄 Refund
+                          </button>
+                        )}
+
+                        {/* Withdrawn badge */}
+                        {c.withdrawn && (
+                          <span className="badge badge-withdrawn">Funds Withdrawn</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
+            )
+          )}
+
+          {/* Events Tab */}
+          {activeTab === 'events' && (
+            <div className="event-feed">
+              {events.length === 0 ? (
+                <div className="event-empty">
+                  <p>📡</p>
+                  <p>Listening for contract events...</p>
+                  <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 8 }}>
+                    Events will appear here as they happen on-chain
+                  </p>
+                </div>
+              ) : (
+                events.map((evt) => (
+                  <div className="event-item" key={evt.id}>
+                    <div className="event-dot" />
+                    <div className="event-content">
+                      <div className="event-type">{evt.type}</div>
+                      <div className="event-detail">
+                        {evt.type === 'created' && `Campaign #${(evt.data as unknown[])?.[0]} created — Goal: ${stroopsToXlm(BigInt(String((evt.data as unknown[])?.[2] || 0)))} XLM`}
+                        {evt.type === 'contrib' && `Contribution to #${(evt.data as unknown[])?.[0]} — ${stroopsToXlm(BigInt(String((evt.data as unknown[])?.[2] || 0)))} XLM`}
+                        {evt.type === 'goal' && `🎯 Campaign #${(evt.data as unknown[])?.[0]} reached its goal!`}
+                        {evt.type === 'withdraw' && `💰 Campaign #${(evt.data as unknown[])?.[0]} — Funds withdrawn`}
+                        {evt.type === 'refund' && `🔄 Refund from #${(evt.data as unknown[])?.[0]}`}
+                        {!['created', 'contrib', 'goal', 'withdraw', 'refund'].includes(evt.type) && JSON.stringify(evt.data)}
+                      </div>
+                      <div className="event-time">Ledger #{evt.ledger} — {new Date(evt.timestamp).toLocaleTimeString()}</div>
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
-          </motion.div>
+          )}
+        </>
+      )}
 
-        </main>
+      {/* Create Campaign Modal */}
+      {showCreateModal && (
+        <div className="modal-overlay" onClick={() => setShowCreateModal(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h2>🚀 Create Campaign</h2>
 
-        {/* Footer */}
-        <motion.footer 
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          transition={{ duration: 0.5, delay: 0.3 }}
-          className="border-t border-white/5 py-8 text-center text-xs text-gray-500 space-y-2 mt-8"
-        >
-          <p>© {new Date().getFullYear()} StellarPay. Tüm hakları saklıdır.</p>
-          <p className="flex items-center justify-center space-x-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-pulse" />
-            <span>Stellar Testnet Ağı ile senkronize çalışır.</span>
-          </p>
-        </motion.footer>
+            <div className="form-group">
+              <label>Campaign Title</label>
+              <input
+                type="text"
+                placeholder="My Awesome Project"
+                value={formTitle}
+                onChange={(e) => setFormTitle(e.target.value)}
+              />
+            </div>
 
-      </div>
+            <div className="form-group">
+              <label>Description</label>
+              <textarea
+                placeholder="Describe your campaign..."
+                value={formDesc}
+                onChange={(e) => setFormDesc(e.target.value)}
+              />
+            </div>
+
+            <div className="form-group">
+              <label>Goal (XLM)</label>
+              <input
+                type="number"
+                placeholder="100"
+                step="1"
+                min="1"
+                value={formGoal}
+                onChange={(e) => setFormGoal(e.target.value)}
+              />
+              <small>Minimum 1 XLM</small>
+            </div>
+
+            <div className="form-group">
+              <label>Duration (Days)</label>
+              <input
+                type="number"
+                placeholder="30"
+                min="1"
+                max="365"
+                value={formDays}
+                onChange={(e) => setFormDays(e.target.value)}
+              />
+              <small>1–365 days</small>
+            </div>
+
+            <div className="modal-actions">
+              <button className="btn btn-secondary" onClick={() => setShowCreateModal(false)}>
+                Cancel
+              </button>
+              <button
+                className="btn btn-primary"
+                onClick={handleCreateCampaign}
+                disabled={!formTitle || !formGoal || !formDays}
+              >
+                🚀 Create
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Footer */}
+      <footer className="footer">
+        <p>
+          ⭐ StarFund — Built on{' '}
+          <a href="https://stellar.org" target="_blank" rel="noopener noreferrer">Stellar</a>
+          {' '}with Soroban Smart Contracts
+        </p>
+      </footer>
     </div>
   );
 }
-
-export default App;

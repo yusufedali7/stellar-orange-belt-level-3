@@ -1,6 +1,6 @@
-import { Buffer } from 'buffer';
-// @ts-ignore — Stellar SDK requires Buffer in browser
-window.Buffer = window.Buffer || Buffer;
+import { Buffer } from 'buffer'
+// @ts-ignore
+window.Buffer = window.Buffer || Buffer
 
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
